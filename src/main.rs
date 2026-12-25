@@ -5,12 +5,15 @@ mod multipart;
 mod window;
 
 use config::{Backend, Config};
+use rustls::{ClientConnection, StreamOwned};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BUFFER: usize = 64 * 1024;
+/// Hosted providers list hundreds of models; OpenRouter's reply is about 1 MB.
+const MAX_INVENTORY: u64 = 16 * 1024 * 1024;
 /// How long a client may stay silent mid-request, or idle between requests on
 /// a persistent connection, and how long a write to it may block.
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
@@ -77,6 +80,27 @@ fn connect(backend: &Backend, timeout: Duration, io: Duration) -> Result<TcpStre
     Err(unreachable())
 }
 
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// Wraps a socket in TLS if the backend uses https. The handshake finishes
+/// here, so no request byte or key is sent before the certificate is verified.
+fn secure<S: Stream + 'static>(
+    mut socket: S,
+    backend: &Backend,
+    config: &Config,
+) -> Result<Box<dyn Stream>> {
+    let Some(name) = &backend.tls else {
+        return Ok(Box::new(socket));
+    };
+    let mut tls =
+        ClientConnection::new(config.tls.clone(), name.clone()).map_err(|_| unreachable())?;
+    while tls.is_handshaking() {
+        tls.complete_io(&mut socket).map_err(|_| unreachable())?;
+    }
+    Ok(Box::new(StreamOwned::new(tls, socket)))
+}
+
 fn connection_header(close: bool) -> &'static str {
     if close {
         "Connection: close\r\n"
@@ -98,17 +122,23 @@ fn error(client: &mut TcpStream, fault: Fault, close: bool) -> std::io::Result<(
     client.write_all(&out)
 }
 
-fn inventory(backend: &Backend) -> Option<serde_json::Value> {
+fn inventory(index: usize, config: &Config) -> Option<serde_json::Value> {
+    let backend = &config.backends[index];
     let timeout = Duration::from_secs(2);
     let deadline = Instant::now() + timeout;
-    let mut socket = connect(backend, timeout, timeout).ok()?;
-    write!(
-        socket,
-        "GET {}/v1/models HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+    let socket = connect(backend, timeout, timeout).ok()?;
+    let mut stream = secure(Deadline { socket, deadline }, backend, config).ok()?;
+    let mut head = format!(
+        "GET {}/v1/models HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
         backend.base, backend.authority
-    )
-    .ok()?;
-    let mut reader = BufReader::with_capacity(BUFFER, Deadline { socket, deadline });
+    );
+    if let Some(auth) = &backend.auth {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut reader = BufReader::with_capacity(BUFFER, stream);
     let response = http::response(&mut reader).ok()?;
     if !(200..300).contains(&response.status) {
         return None;
@@ -118,17 +148,34 @@ fn inventory(backend: &Backend) -> Option<serde_json::Value> {
         &mut reader,
         &response.headers,
         &mut bytes,
-        1024 * 1024,
+        MAX_INVENTORY,
         false,
     )
     .ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let mut entry = value
+    let listed: Vec<_> = value
         .get("data")?
         .as_array()?
         .iter()
-        .find(|v| v.is_object())?
-        .clone();
+        .filter(|v| v.is_object())
+        .collect();
+    let id = |v: &serde_json::Value| v.get("id").and_then(|id| id.as_str()).map(str::to_owned);
+    let upstream = |v: &serde_json::Value| backend.upstream.is_some() && id(v) == backend.upstream;
+    let routed = |v: &serde_json::Value| {
+        id(v).is_some_and(|id| config.routes.get(id.as_bytes()) == Some(&index))
+    };
+    // A server that lists one model means that one, whatever it calls it. With
+    // several and no match, claim no details rather than another model's.
+    let mut entry = match listed.as_slice() {
+        [] => return None,
+        [only] => (*only).clone(),
+        many => many
+            .iter()
+            .find(|v| upstream(v))
+            .or_else(|| many.iter().find(|v| routed(v)))
+            .map(|v| (*v).clone())
+            .unwrap_or_else(|| serde_json::json!({"object": "model", "owned_by": "switchyard"})),
+    };
     entry
         .as_object_mut()?
         .insert("id".to_owned(), backend.name.clone().into());
@@ -152,12 +199,19 @@ impl Read for Deadline {
     }
 }
 
+impl Write for Deadline {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.socket.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 fn models(client: &mut TcpStream, config: &Config, close: bool) -> Result<After> {
     let entries = std::thread::scope(|scope| {
-        let jobs: Vec<_> = config
-            .backends
-            .iter()
-            .map(|backend| scope.spawn(move || inventory(backend)))
+        let jobs: Vec<_> = (0..config.backends.len())
+            .map(|index| scope.spawn(move || inventory(index, config)))
             .collect();
         jobs.into_iter()
             .filter_map(|j| j.join().ok().flatten())
@@ -191,10 +245,23 @@ fn relay(
     spool: &mut http::Spool,
     model: Model,
     is_json: bool,
-    backend: &Backend,
-    close: bool,
+    config: &Config,
+    index: usize,
 ) -> Result<After> {
-    let mut upstream = connect(backend, CONNECT, BACKEND_WAIT)?;
+    let backend = &config.backends[index];
+    let close = wants_close(&request.headers);
+    // Any web page can POST to localhost; don't let one spend a stored key.
+    if backend.auth.is_some() && http::value(&request.headers, "origin").is_some() {
+        return Err(Fault {
+            status: 403,
+            message: "browser requests cannot use a backend with a stored API key",
+        });
+    }
+    let socket = connect(backend, CONNECT, CONNECT)?;
+    let timeouts = socket.try_clone().map_err(Fault::io)?;
+    let mut upstream = secure(socket, backend, config)?;
+    timeouts.set_read_timeout(Some(BACKEND_WAIT)).ok();
+    timeouts.set_write_timeout(Some(BACKEND_WAIT)).ok();
     let rewrite = match (model.range, backend.upstream.as_ref()) {
         (Some(range), Some(value)) => Some((
             range,
@@ -210,26 +277,30 @@ fn relay(
         Some(((start, end), value)) => spool.size - (end - start) + value.len() as u64,
         None => spool.size,
     };
-    write!(
-        upstream,
+    let mut head = format!(
         "{} {}{} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         request.method, backend.base, request.path, backend.authority, length
     )
-    .map_err(|_| unreachable())?;
+    .into_bytes();
+    if let Some(auth) = &backend.auth {
+        head.extend_from_slice(format!("Authorization: {auth}\r\n").as_bytes());
+    }
     let hop = http::hop_headers(&request.headers);
     for header in &request.headers {
         let name = header.name.to_ascii_lowercase();
         if hop.contains(&name) || ["host", "content-length", "expect"].contains(&name.as_str()) {
             continue;
         }
-        upstream
-            .write_all(header.name.as_bytes())
-            .and_then(|_| upstream.write_all(b": "))
-            .and_then(|_| upstream.write_all(&header.value))
-            .and_then(|_| upstream.write_all(b"\r\n"))
-            .map_err(|_| unreachable())?;
+        if backend.auth.is_some() && ["authorization", "x-api-key"].contains(&name.as_str()) {
+            continue;
+        }
+        head.extend_from_slice(header.name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(&header.value);
+        head.extend_from_slice(b"\r\n");
     }
-    upstream.write_all(b"\r\n").map_err(|_| unreachable())?;
+    head.extend_from_slice(b"\r\n");
+    upstream.write_all(&head).map_err(|_| unreachable())?;
     spool.file.seek(SeekFrom::Start(0)).map_err(Fault::io)?;
     if let Some(((start, end), value)) = rewrite {
         http::copy_exact(&mut spool.file, &mut upstream, start)?;
@@ -237,6 +308,7 @@ fn relay(
         spool.file.seek(SeekFrom::Start(end)).map_err(Fault::io)?;
     }
     std::io::copy(&mut spool.file, &mut upstream).map_err(|_| unreachable())?;
+    upstream.flush().map_err(|_| unreachable())?;
     let mut reader = BufReader::with_capacity(BUFFER, upstream);
     let response = http::response(&mut reader).map_err(|_| unreachable())?;
     let framing = http::framing(&response.headers).map_err(|_| unreachable())?;
@@ -287,7 +359,14 @@ fn relay(
         }
         _ => {
             let mut chunked = http::Chunked(client);
-            http::body(&mut reader, &response.headers, &mut chunked, u64::MAX, false).is_ok()
+            http::body(
+                &mut reader,
+                &response.headers,
+                &mut chunked,
+                u64::MAX,
+                false,
+            )
+            .is_ok()
                 && chunked.finish().is_ok()
         }
     };
@@ -376,15 +455,7 @@ fn handle(
             .default
             .ok_or_else(|| bad("request has no model and no default is configured"))?
     };
-    relay(
-        client,
-        request,
-        spool,
-        model,
-        is_json,
-        &config.backends[index],
-        close,
-    )
+    relay(client, request, spool, model, is_json, config, index)
 }
 
 fn wants_close(headers: &[http::Header]) -> bool {

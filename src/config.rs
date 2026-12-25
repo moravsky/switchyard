@@ -1,5 +1,9 @@
 use crate::{bad, Result};
+use rustls::pki_types::ServerName;
+use rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct Backend {
     pub name: String,
@@ -8,6 +12,10 @@ pub struct Backend {
     pub authority: String,
     pub base: String,
     pub upstream: Option<String>,
+    /// Name the certificate must match; None for a plain http backend.
+    pub tls: Option<ServerName<'static>>,
+    /// Stored `Authorization` value, sent in place of the client's credentials.
+    pub auth: Option<String>,
 }
 pub struct Config {
     pub listen: String,
@@ -16,6 +24,7 @@ pub struct Config {
     pub backends: Vec<Backend>,
     pub routes: HashMap<Vec<u8>, usize>,
     pub model_cap: usize,
+    pub tls: Arc<ClientConfig>,
 }
 
 fn text(table: &toml::map::Map<String, toml::Value>, key: &str) -> Result<Option<String>> {
@@ -29,10 +38,46 @@ fn text(table: &toml::map::Map<String, toml::Value>, key: &str) -> Result<Option
         .transpose()
 }
 
-fn url(raw: &str) -> Result<(String, u16, String, String)> {
-    let rest = raw
-        .strip_prefix("http://")
-        .ok_or_else(|| bad("backend URL must use http"))?;
+/// Reads an API key file and returns the `Authorization` value to send.
+fn bearer(file: &str) -> Result<String> {
+    let path = match (file.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(file),
+    };
+    let raw = std::fs::read_to_string(path).map_err(|_| bad("cannot read api_key_file"))?;
+    let key = raw.trim();
+    if key.is_empty() || !key.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(bad("api_key_file must contain only the key"));
+    }
+    Ok(format!("Bearer {key}"))
+}
+
+fn tls() -> Result<Arc<ClientConfig>> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| bad("cannot set up TLS"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+struct Url {
+    secure: bool,
+    host: String,
+    port: u16,
+    authority: String,
+    base: String,
+}
+
+fn url(raw: &str) -> Result<Url> {
+    let (secure, rest) = match (raw.strip_prefix("http://"), raw.strip_prefix("https://")) {
+        (Some(rest), _) => (false, rest),
+        (_, Some(rest)) => (true, rest),
+        _ => return Err(bad("backend URL must use http or https")),
+    };
     if rest
         .bytes()
         .any(|c| c <= 32 || c >= 127 || matches!(c, b'?' | b'#' | b'\\' | b'@'))
@@ -76,6 +121,7 @@ fn url(raw: &str) -> Result<(String, u16, String, String)> {
             .filter(|&n| n > 0)
             .ok_or_else(|| bad("invalid backend port"))?,
         Some(_) => return Err(bad("invalid backend port")),
+        None if secure => 443,
         None => 80,
     };
     // Percent escapes in a configured path must be well formed; leave valid escapes intact.
@@ -93,12 +139,13 @@ fn url(raw: &str) -> Result<(String, u16, String, String)> {
         }
         i += 1;
     }
-    Ok((
-        host.to_owned(),
+    Ok(Url {
+        secure,
+        host: host.to_owned(),
         port,
-        authority.to_owned(),
-        base.trim_end_matches('/').to_owned(),
-    ))
+        authority: authority.to_owned(),
+        base: base.trim_end_matches('/').to_owned(),
+    })
 }
 
 pub fn load(raw: &str) -> Result<Config> {
@@ -135,22 +182,27 @@ pub fn load(raw: &str) -> Result<Config> {
         backends: Vec::new(),
         routes: HashMap::new(),
         model_cap: 1,
+        tls: tls()?,
     };
     for (index, entry) in entries.iter().enumerate() {
         let table = entry
             .as_table()
             .ok_or_else(|| bad("backend must be a table"))?;
-        if table
-            .keys()
-            .any(|k| !["name", "url", "aliases", "upstream_model"].contains(&k.as_str()))
-        {
+        let known = ["name", "url", "aliases", "upstream_model", "api_key_file"];
+        if table.keys().any(|k| !known.contains(&k.as_str())) {
             return Err(bad("unknown backend field"));
         }
         let name = text(table, "name")?
             .filter(|s| !s.is_empty())
             .ok_or_else(|| bad("backend has no name"))?;
         let raw_url = text(table, "url")?.ok_or_else(|| bad("backend has no URL"))?;
-        let (host, port, authority, base) = url(&raw_url)?;
+        let url = url(&raw_url)?;
+        let tls = if url.secure {
+            let name = ServerName::try_from(url.host.clone());
+            Some(name.map_err(|_| bad("invalid backend host"))?)
+        } else {
+            None
+        };
         let mut names = vec![name.clone()];
         if let Some(aliases) = table.get("aliases") {
             for alias in aliases
@@ -180,11 +232,15 @@ pub fn load(raw: &str) -> Result<Config> {
         }
         cfg.backends.push(Backend {
             name,
-            host,
-            port,
-            authority,
-            base,
+            host: url.host,
+            port: url.port,
+            authority: url.authority,
+            base: url.base,
             upstream: text(table, "upstream_model")?,
+            tls,
+            auth: text(table, "api_key_file")?
+                .map(|file| bearer(&file))
+                .transpose()?,
         });
     }
     if default_name.is_some() && cfg.default.is_none() {
